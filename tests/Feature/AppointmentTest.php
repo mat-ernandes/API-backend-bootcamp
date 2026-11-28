@@ -214,6 +214,11 @@ class AppointmentTest extends TestCase
         $this->assertTrue(Patient::all()->every(fn (Patient $p) => str_ends_with($p->email, '@teste.com')));
         $this->assertGreaterThan(0, Appointment::whereDate('starts_at', $this->amanha)->count());
 
+        // "Amanhã" é calculado no fuso de São Paulo.
+        $this->assertSame('America/Sao_Paulo', config('app.timezone'));
+        $amanhaSp = Carbon::now('America/Sao_Paulo')->addDay()->toDateString();
+        $this->assertGreaterThan(0, Appointment::whereDate('starts_at', $amanhaSp)->count());
+
         // Os horários de demonstração não se sobrepõem.
         Appointment::where('status', '!=', 'cancelled')->get()->each(function (Appointment $a) {
             $this->assertFalse(Appointment::overlapping($a->starts_at, $a->ends_at, $a->id)->exists());

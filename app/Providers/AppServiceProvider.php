@@ -2,6 +2,7 @@
 
 namespace App\Providers;
 
+use App\Http\Controllers\PatientSessionController;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
@@ -34,6 +35,19 @@ class AppServiceProvider extends ServiceProvider
                     return response()->json([
                         'message' => 'Muitas tentativas de login. Tente novamente em instantes.',
                     ], 429, $headers);
+                });
+        });
+
+        // Páginas públicas do link de lembrete: 10 requisições por minuto por IP
+        // (dificulta tentar adivinhar tokens por força bruta).
+        RateLimiter::for('sessao-publica', function (Request $request) {
+            return Limit::perMinute(10)
+                ->by($request->ip())
+                ->response(function (Request $request, array $headers) {
+                    return response()->view('sessao.mensagem', [
+                        'title' => 'Muitas tentativas',
+                        'message' => 'Você fez muitas requisições em pouco tempo. Aguarde um minuto e tente novamente.',
+                    ], 429, $headers + PatientSessionController::HEADERS);
                 });
         });
     }
