@@ -53,7 +53,24 @@ class AppointmentController extends Controller
         $data = $request->validated();
 
         DB::transaction(function () use ($data, $appointment) {
+            $previousStatus = $appointment->status;
             $appointment->fill($data);
+
+            // isDirty compara o valor já convertido em data: "09:00" e "09:00:00"
+            // são o mesmo horário e não contam como mudança.
+            $rescheduled = $appointment->isDirty('starts_at');
+
+            if ($rescheduled) {
+                // Novo horário: o lembrete precisa ser enviado de novo.
+                $appointment->reminder_sent_at = null;
+
+                // O paciente precisa confirmar o novo horário, a menos que a
+                // psicóloga tenha informado o status explicitamente.
+                if (! array_key_exists('status', $data)
+                    && in_array($previousStatus, [AppointmentStatus::RescheduleRequested, AppointmentStatus::Confirmed], true)) {
+                    $appointment->status = AppointmentStatus::Scheduled;
+                }
+            }
 
             // Sessão cancelada não ocupa horário, então não precisa checar.
             if ($appointment->status !== AppointmentStatus::Cancelled) {
@@ -61,6 +78,11 @@ class AppointmentController extends Controller
             }
 
             $appointment->save();
+
+            if ($rescheduled) {
+                // Links antigos (do horário anterior) deixam de valer.
+                $appointment->tokens()->whereNull('used_at')->delete();
+            }
         });
 
         return new AppointmentResource($appointment->load('patient'));

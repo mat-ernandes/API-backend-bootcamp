@@ -4,12 +4,14 @@ namespace Tests\Feature;
 
 use App\Enums\AppointmentStatus;
 use App\Models\Appointment;
+use App\Models\AppointmentToken;
 use App\Models\Patient;
 use App\Models\User;
 use Database\Seeders\DemoSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Laravel\Sanctum\Sanctum;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 class AppointmentTest extends TestCase
@@ -203,6 +205,97 @@ class AppointmentTest extends TestCase
         // Status inválido.
         $this->putJson("/api/appointments/{$outra->id}", ['status' => 'pago'])
             ->assertStatus(422)->assertJsonValidationErrors(['status']);
+    }
+
+    /**
+     * Sessão amanhã às 11h, com lembrete já enviado, um token pendente e um já usado.
+     *
+     * @return array{Appointment, string, AppointmentToken}
+     */
+    private function sessaoComLembrete(AppointmentStatus $status): array
+    {
+        $sessao = Appointment::factory()->for($this->patient)
+            ->at($this->amanha->copy()->setTime(11, 0))
+            ->status($status)
+            ->create(['reminder_sent_at' => now()->subHour()]);
+
+        $pendente = AppointmentToken::issueFor($sessao);
+        AppointmentToken::issueFor($sessao);
+        $usado = AppointmentToken::where('token_hash', '!=', AppointmentToken::hash($pendente))->first();
+        $usado->consume();
+
+        return [$sessao, $pendente, $usado];
+    }
+
+    /**
+     * @return array<string, array{AppointmentStatus}>
+     */
+    public static function statusQueVoltamParaScheduled(): array
+    {
+        return [
+            'reschedule_requested' => [AppointmentStatus::RescheduleRequested],
+            'confirmed' => [AppointmentStatus::Confirmed],
+        ];
+    }
+
+    #[DataProvider('statusQueVoltamParaScheduled')]
+    public function test_mudar_horario_reinicia_lembrete_tokens_e_status(AppointmentStatus $status): void
+    {
+        [$sessao, $pendente, $usado] = $this->sessaoComLembrete($status);
+
+        $this->putJson("/api/appointments/{$sessao->id}", [
+            'starts_at' => $this->amanha->format('Y-m-d').' 15:00',
+            'ends_at' => $this->amanha->format('Y-m-d').' 15:50',
+        ])->assertOk()
+            ->assertJsonPath('data.status', 'scheduled')
+            ->assertJsonPath('data.reminder_sent_at', null);
+
+        $sessao->refresh();
+        $this->assertNull($sessao->reminder_sent_at);
+        $this->assertSame(AppointmentStatus::Scheduled, $sessao->status);
+
+        // O link antigo não vale mais; o token já usado fica como histórico.
+        $this->assertNull(AppointmentToken::findActionable($pendente));
+        $this->assertDatabaseMissing('appointment_tokens', ['token_hash' => AppointmentToken::hash($pendente)]);
+        $this->assertDatabaseHas('appointment_tokens', ['id' => $usado->id]);
+        $this->get("/sessao/{$pendente}")->assertStatus(404)->assertSee('Link inválido ou expirado');
+    }
+
+    public function test_mudar_horario_com_status_explicito_mantem_o_status_informado(): void
+    {
+        [$sessao, $pendente] = $this->sessaoComLembrete(AppointmentStatus::RescheduleRequested);
+
+        $this->putJson("/api/appointments/{$sessao->id}", [
+            'starts_at' => $this->amanha->format('Y-m-d').' 15:00',
+            'ends_at' => $this->amanha->format('Y-m-d').' 15:50',
+            'status' => 'confirmed',
+        ])->assertOk()
+            ->assertJsonPath('data.status', 'confirmed')
+            ->assertJsonPath('data.reminder_sent_at', null);
+
+        $this->assertDatabaseMissing('appointment_tokens', ['token_hash' => AppointmentToken::hash($pendente)]);
+    }
+
+    public function test_sem_mudar_horario_nao_mexe_em_lembrete_nem_tokens(): void
+    {
+        [$sessao, $pendente] = $this->sessaoComLembrete(AppointmentStatus::RescheduleRequested);
+        $lembreteOriginal = $sessao->reminder_sent_at->toDateTimeString();
+
+        // Mesmo horário (em outro formato) + só o fim mudou + troca do paciente:
+        // nada disso é mudança de starts_at.
+        $outro = Patient::factory()->create();
+        $this->putJson("/api/appointments/{$sessao->id}", [
+            'patient_id' => $outro->id,
+            'starts_at' => $this->amanha->format('Y-m-d').'T11:00:00',
+            'ends_at' => $this->amanha->format('Y-m-d').' 12:00',
+        ])->assertOk()
+            ->assertJsonPath('data.status', 'reschedule_requested');
+
+        $sessao->refresh();
+        $this->assertSame($lembreteOriginal, $sessao->reminder_sent_at->toDateTimeString());
+        $this->assertSame(AppointmentStatus::RescheduleRequested, $sessao->status);
+        $this->assertSame(2, $sessao->tokens()->count());
+        $this->assertDatabaseHas('appointment_tokens', ['token_hash' => AppointmentToken::hash($pendente), 'used_at' => null]);
     }
 
     public function test_demo_seeder_cria_dados_ficticios(): void
