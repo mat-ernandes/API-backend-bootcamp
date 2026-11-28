@@ -14,7 +14,12 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
-        //
+        // Em /api/* o middleware de autenticação não redireciona visitantes
+        // (esta API não tem rota "login" de página). Sem redirecionamento,
+        // a AuthenticationException vira 401 em JSON, com ou sem header Accept.
+        $middleware->redirectGuestsTo(
+            fn (Request $request) => $request->is('api/*') ? null : route('login'),
+        );
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         // Toda resposta de erro em /api/* sai em JSON (401, 422, 429...).
